@@ -177,6 +177,16 @@ impl Stage {
     }
 }
 
+/// A migration only fills a missing leaf. Stage the entire copy beside the
+/// list so a failed write cannot leave a prefix that the next run accepts.
+pub(crate) fn publish_new_list(destination: &Path, body: &str) -> io::Result<()> {
+    validate_local_text_size(body.as_bytes(), "plugin list", destination)?;
+    let stage = Stage::new(destination, body.as_bytes(), None)?;
+    #[cfg(unix)]
+    stage.prepare()?;
+    stage.publish(destination, None)
+}
+
 impl Drop for Stage {
     fn drop(&mut self) {
         let _ = fs::remove_file(&self.path);

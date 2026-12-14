@@ -461,3 +461,55 @@ fn lock_and_both_restore_commands_reject_linked_lock_leaves() {
     }
     fs::remove_dir_all(root).unwrap();
 }
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_legacy_copy_never_publishes_a_prefix_and_can_retry() {
+    use std::os::unix::process::CommandExt;
+
+    let root = fixture_root("legacy-short-write");
+    let home = root.join("home");
+    let legacy = home.join(".config/herdr-lazy/plugins.list");
+    let current = root.join("current");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::create_dir_all(&current).unwrap();
+    let contents = "owner/first\nowner/second\n";
+    fs::write(&legacy, contents).unwrap();
+    let list = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-lazy"));
+        command
+            .arg("list")
+            .env_remove("HERDR_LAZY_LIST")
+            .env("HOME", &home)
+            .env("HERDR_PLUGIN_CONFIG_DIR", &current);
+        command
+    };
+    let mut limited = list();
+    // Limit the child alone. A partial first write succeeds, then write_all
+    // sees EFBIG. Ignore SIGXFSZ so the child can run its cleanup path.
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 12,
+                rlim_max: 12,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let failed = limited.output().unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), contents);
+    assert_eq!(fs::read_dir(&current).unwrap().count(), 0);
+    assert!(list().output().unwrap().status.success());
+    assert_eq!(
+        fs::read_to_string(current.join("plugins.list")).unwrap(),
+        contents
+    );
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), contents);
+    fs::remove_dir_all(root).unwrap();
+}

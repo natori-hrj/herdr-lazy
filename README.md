@@ -366,6 +366,26 @@ description someone had to remember to write:
 Enter runs the highlighted entry — an action, or a pane it opens — so you can try something
 without first working out how to reach it.
 
+### Checking a plugin’s origin
+
+In Details, press `p` for provenance. Use `j`/`k`, Page Up and Page Down, or the mouse
+wheel to scroll. Press `p` or Esc to return to the same action and scroll position.
+Missing or ambiguous installations show the available facts directly. Opening Details
+and reviewing provenance work offline and leave legacy lists in place.
+
+The report labels the requested ref from `plugins.list`, the resolved revision reported
+by Herdr, the lock entry and the last push seen in the Marketplace cache. Unknown values
+stay visible. A matching lock means the two recorded revisions agree. It cannot authenticate
+the plugin or verify the files on disk.
+
+Manage re-reads the list and Herdr inventory before running an action, opening a pane,
+reading or reloading logs, or saving a key binding. Local links need an absolute plugin root
+or manifest path. GitHub installs need a repository, a full revision, and an installation
+time or path. If the installation or selected declaration has changed, the inventory is
+ambiguous, or a read fails, Manage skips the operation. Press `Ctrl+R` and inspect the
+current row before retrying. The inventory read and Herdr command are separate calls,
+so a change between them cannot be detected.
+
 ### Binding it to a key
 
 herdr has no command palette, and a plugin manifest cannot suggest a keybinding. Until an
@@ -403,7 +423,7 @@ is refused rather than shadowed.
 
 ## Spotting updates
 
-`↑` beside a commit means the plugin's repository has been pushed to since that copy was
+`^` beside a commit means the plugin's repository has been pushed to since that copy was
 installed, and the header counts how many. `u` updates them.
 
 It is a hint, and worded as one. The comparison is between the marketplace index's
