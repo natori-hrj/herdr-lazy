@@ -201,6 +201,20 @@ pub(crate) fn config_dir() -> PathBuf {
     resolved_config_dir(ConfigLookup::Cached).unwrap_or_else(|_| legacy_config_dir())
 }
 
+/// Preferences belong to Herdr's config directory even when HERDR_LAZY_LIST
+/// points elsewhere. Never use the compatibility fallback for a Manage write.
+fn settings_dir_for_write() -> io::Result<PathBuf> {
+    let expected = resolved_config_dir(ConfigLookup::Cached)
+        .map_err(|_| io::Error::other("config directory unknown · refresh Manage with Ctrl+R"))?;
+    let current = resolved_config_dir(ConfigLookup::Probe).map_err(io::Error::other)?;
+    if current != expected {
+        return Err(io::Error::other(
+            "config directory changed · refresh Manage with Ctrl+R",
+        ));
+    }
+    Ok(current)
+}
+
 enum ConfigLookup {
     Cached,
     Refresh,
@@ -700,7 +714,14 @@ fn observe_bundle(lookup: ConfigLookup) -> Result<ObservedBundle, BundleError> {
     let explicit = bundle_override();
     let allow_legacy = explicit.is_none();
     let path = match explicit {
-        Some(path) => path,
+        Some(path) => {
+            // An explicit list is independent of preference discovery. A full
+            // refresh should still allow a failed settings lookup to recover.
+            if matches!(lookup, ConfigLookup::Refresh) {
+                let _ = resolved_config_dir(lookup);
+            }
+            path
+        }
         None => resolved_config_dir(lookup)
             .map_err(BundleError::Location)?
             .join("plugins.list"),
@@ -2800,7 +2821,7 @@ fn should_run_auto_sync(bootstrap: BootstrapResult, enabled: bool) -> bool {
 /// Lives here rather than in the pane because the CLI and the pane must agree on what the
 /// marker file means; two implementations of "is it on" would eventually disagree.
 pub(crate) fn toggle_auto_sync() -> io::Result<(bool, String)> {
-    let marker = config_dir().join("auto-sync");
+    let marker = settings_dir_for_write()?.join("auto-sync");
     if marker.exists() {
         fs::remove_file(&marker)?;
         Ok((
@@ -3731,9 +3752,18 @@ pub(crate) fn add_to_list(spec: &str) -> io::Result<String> {
 }
 
 // GitHub owner and repository names ignore case. Paths inside the repository do not.
+fn plugin_path_parts(repo: &str) -> (&str, &str) {
+    let end = repo
+        .match_indices('/')
+        .nth(1)
+        .map_or(repo.len(), |(i, _)| i);
+    repo.split_at(end)
+}
+
 fn same_plugin_path(left: &str, right: &str) -> bool {
-    repo_root(left).eq_ignore_ascii_case(&repo_root(right))
-        && left.split('/').skip(2).eq(right.split('/').skip(2))
+    let (left_root, left_path) = plugin_path_parts(left);
+    let (right_root, right_path) = plugin_path_parts(right);
+    left_root.eq_ignore_ascii_case(right_root) && left_path == right_path
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -3795,10 +3825,19 @@ fn merge_specs_into_list(path: &Path, specs: &[Spec]) -> io::Result<ListMergeRes
 /// Compared by repo rather than by line, so an entry the user has pinned (`owner/repo@v1`)
 /// counts as present — re-adding it unpinned would quietly undo their pin on the next sync.
 fn fresh_plugins(e: &extras::Extra, existing: &[String]) -> Vec<String> {
-    let listed: Vec<String> = existing.iter().map(|l| Spec::parse(l).repo).collect();
-    e.plugins
+    unlisted_entries(&e.plugins, existing)
+}
+
+fn unlisted_entries(entries: &[String], existing: &[String]) -> Vec<String> {
+    fn key(entry: &str) -> (String, String) {
+        let spec = Spec::parse(entry);
+        let (root, path) = plugin_path_parts(&spec.repo);
+        (root.to_ascii_lowercase(), path.to_owned())
+    }
+    let mut listed: std::collections::HashSet<_> = existing.iter().map(|e| key(e)).collect();
+    entries
         .iter()
-        .filter(|pl| !listed.iter().any(|l| l == *pl))
+        .filter(|e| listed.insert(key(e)))
         .cloned()
         .collect()
 }
@@ -3817,16 +3856,20 @@ pub(crate) fn add_extra_to_list(e: &extras::Extra) -> io::Result<Vec<String>> {
 /// The whole of the above, against a given file — so the write can be tested against a real
 /// one without an environment variable that other tests would race on.
 fn add_extra_at(p: &Path, e: &extras::Extra) -> io::Result<Vec<String>> {
-    let fresh = fresh_plugins(e, &read_lines(p));
-    if fresh.is_empty() {
-        return Ok(fresh);
-    }
-    ensure_parent(p)?;
+    append_unlisted(p, &e.header(), &e.plugins)
+}
+
+fn append_unlisted(p: &Path, header: &str, entries: &[String]) -> io::Result<Vec<String>> {
     let mut body = match read_local_text(p, "plugin list") {
         Ok(body) => body,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
+    let fresh = unlisted_entries(entries, &bundle_lines(&body));
+    if fresh.is_empty() {
+        return Ok(fresh);
+    }
+    ensure_parent(p)?;
     // A blank line separates the block from what is above it — but only when there is
     // something above it, so a list created by this does not start with an empty line.
     if !body.is_empty() {
@@ -3835,7 +3878,7 @@ fn add_extra_at(p: &Path, e: &extras::Extra) -> io::Result<Vec<String>> {
         }
         body.push('\n');
     }
-    body.push_str(&e.header());
+    body.push_str(header);
     body.push('\n');
     for pl in &fresh {
         body.push_str(pl);
@@ -3943,35 +3986,7 @@ fn classify_build(toml: &str) -> BuildCheck {
 /// act of taking them, not about each plugin, and a list is meant to stay readable.
 pub(crate) fn add_adopted_to_list(spec: &str, entries: &[String]) -> io::Result<Vec<String>> {
     migrate_legacy_bundle()?;
-    let p = bundle_path();
-    let listed: Vec<String> = read_lines(&p).iter().map(|l| Spec::parse(l).repo).collect();
-    let fresh: Vec<String> = entries
-        .iter()
-        .filter(|e| !listed.contains(&Spec::parse(e).repo))
-        .cloned()
-        .collect();
-    if fresh.is_empty() {
-        return Ok(fresh);
-    }
-    ensure_parent(&p)?;
-    let mut body = match read_local_text(&p, "plugin list") {
-        Ok(body) => body,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
-        Err(error) => return Err(error),
-    };
-    if !body.is_empty() {
-        if !body.ends_with('\n') {
-            body.push('\n');
-        }
-        body.push('\n');
-    }
-    body.push_str(&format!("# from {}\n", spec));
-    for e in &fresh {
-        body.push_str(e);
-        body.push('\n');
-    }
-    write_local_text(&p, &body, "plugin list")?;
-    Ok(fresh)
+    append_unlisted(&bundle_path(), &format!("# from {spec}"), entries)
 }
 
 /// Drop an entry from the list. Does NOT uninstall — that is `sync --prune`.
@@ -5450,6 +5465,18 @@ command = "something.else"
     fn a_pinned_entry_counts_as_already_listed() {
         let existing = vec!["owner/have@v1.2.0".to_string()];
         assert!(fresh_plugins(&extra(&["owner/have"]), &existing).is_empty());
+    }
+
+    #[test]
+    fn extras_preserve_pins_across_repo_case_changes_but_keep_distinct_paths() {
+        let existing = vec!["Org/Tool@v1".into(), "Org/Tool/Pane@v2".into()];
+        let additions = extra(&[
+            "org/tool",
+            "org/tool/Pane",
+            "org/tool/pane@v3",
+            "ORG/Tool/pane",
+        ]);
+        assert_eq!(fresh_plugins(&additions, &existing), ["org/tool/pane@v3"]);
     }
 
     /// A path of our own in the temp directory, named after the test so two never collide.

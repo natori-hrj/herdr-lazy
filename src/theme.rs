@@ -337,7 +337,7 @@ fn load_saved(path: &Path) -> Result<Theme, &'static str> {
 }
 
 pub(crate) fn save(value: &str) -> io::Result<()> {
-    save_to(&crate::config_dir().join("theme"), value)
+    save_to(&crate::settings_dir_for_write()?.join("theme"), value)
 }
 
 fn save_to(path: &Path, value: &str) -> io::Result<()> {

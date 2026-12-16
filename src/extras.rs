@@ -30,6 +30,15 @@ pub(crate) enum Source {
 }
 
 impl Extra {
+    pub(crate) fn is_listed(&self, listed: &[String]) -> bool {
+        self.plugins.iter().all(|entry| {
+            let repo = crate::Spec::parse(entry).repo;
+            listed
+                .iter()
+                .any(|item| crate::same_plugin_path(item, &repo))
+        })
+    }
+
     /// The comment written above an extra's plugins in `plugins.list`.
     ///
     /// One function because two callers write it — `init --extras` builds a fresh list, the

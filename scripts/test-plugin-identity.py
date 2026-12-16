@@ -15,7 +15,7 @@ import time
 
 
 @contextmanager
-def manage(binary, root, discovery=False):
+def manage(binary, root, discovery=False, list_override=None):
     inventory = root / "inventory"
     calls = root / "calls"
     config = root / "config.toml"
@@ -30,7 +30,9 @@ case "$*" in
     --version) echo 'herdr 0.9.5' ;;
     'plugin config-dir herdr-lazy') /bin/cat location ;;
     'plugin list --json') /bin/cat inventory ;;
-    *) printf '%s\\n' "$*" >> calls; echo "response $(/usr/bin/wc -l < calls)" ;;
+    *) printf '%s\\n' "$*" >> calls
+       if [ -f next-inventory ]; then /bin/mv next-inventory inventory; fi
+       echo "response $(/usr/bin/wc -l < calls)" ;;
 esac
 """)
     herdr.chmod(0o700)
@@ -43,6 +45,8 @@ esac
                HERDR_LAZY_CONFIG_PATH=str(config), TERM="xterm-256color")
     if not discovery:
         env["HERDR_PLUGIN_CONFIG_DIR"] = str(root)
+    if list_override:
+        env["HERDR_LAZY_LIST"] = str(list_override)
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (32, 100))
     proc = subprocess.Popen(
@@ -192,8 +196,88 @@ def exercise_lists(binary, root, scenario):
         bundle.write_text("org/alpha\n")
         legacy.write_text("org/beta\n")
     (root / "inventory").write_text(json.dumps({"result": {"plugins": plugins}}))
-    with manage(binary, root, discovery=True) as (expect, check, _, _):
-        if scenario == "legacy":
+    if scenario == "extras":
+        bundle.write_text("RMARGANTI/herdr-pluck@v1\nDEVASHISH2203/herdr-worktrunk@v1\n")
+    override = bundle if scenario == "settings-override" else None
+    with manage(binary, root, discovery=True, list_override=override) as (expect, check, replace, _):
+        if scenario in ("settings", "settings-override"):
+            expect(b"", b"org/alpha")
+            marker = current / "auto-sync"
+            old_marker = legacy.parent / "auto-sync"
+            marker.touch()
+            old_marker.touch()
+            location.unlink()
+            expect(b"\x12", b"re-read your list" if override else b"Cannot read plugin list")
+            expect(b"A", b"could not change auto-sync")
+            location.write_text(str(current) + "\n")
+            expect(b"Tj\r", b"Could not save theme")
+            expect(b"\x1b", b"org/alpha")
+            assert marker.exists() and old_marker.exists()
+            assert not (legacy.parent / "theme").exists()
+            assert not (current / "theme").exists()
+            expect(b"\x12", b"re-read your list")
+            location.write_text(str(legacy.parent) + "\n")
+            expect(b"A", b"could not change auto-sync")
+            location.write_text(str(current) + "\n")
+            expect(b"A", b"auto-sync off")
+            expect(b"Tj\r", b"Theme saved")
+            assert not marker.exists() and old_marker.exists()
+            assert (current / "theme").is_file() and not (legacy.parent / "theme").exists()
+            check()
+        elif scenario == "adopt":
+            expect(b"", b"org/alpha")
+            expect(b"f", b"read it")
+            bundle.write_text("org/beta\n")
+            expect(b"\r", b"Esc then Ctrl+R")
+            expect(b"\x1b", b"org/alpha")
+            expect(b"\x12", b"org/beta")
+            check()
+        elif scenario == "extras":
+            original = bundle.read_text()
+            expect(b"", b"RMARGANTI")
+            expect(b"e", b"opt-in picks")
+            expect(b"\r", b"already in your list")
+            assert bundle.read_text() == original
+            expect(b"U", b"press any key")
+            check()
+            expect(b" ", b"RMARGANTI")
+        elif scenario == "mid-batch":
+            expect(b"", b"org/alpha")
+            changed = dict(installed("other"), plugin_id="beta")
+            (root / "next-inventory").write_text(json.dumps({"result": {"plugins": [changed]}}))
+            expect(b" j x", b"uninstalled 1")
+            check("plugin uninstall alpha")
+        elif scenario == "lifecycle":
+            expect(b"", b"org/alpha")
+            alpha, beta = plugins
+            other = dict(installed("other"), plugin_id="alpha")
+            replace(other, beta)
+            for key in (b"x", b"D"):
+                expect(key, b"not confirmed")
+            replace(alpha, alpha)
+            expect(b"x", b"not confirmed")
+            (root / "inventory").write_text("unreadable")
+            expect(b"D", b"not confirmed")
+            # Even the first, unchanged row must be left alone on a stale batch.
+            replace(alpha, dict(beta, source=dict(beta["source"], installed_unix_ms=124)))
+            expect(b" j x", b"not confirmed")
+            expect(b"D", b"not confirmed")
+            check()
+            replace(alpha, beta)
+            expect(b"D", b"disabled 2")
+            expected = ["plugin disable alpha", "plugin disable beta"]
+            check(*expected)
+            disabled = dict(alpha, enabled=False)
+            replace(disabled, beta)
+            expect(b"\x12g", b"re-read your list")
+            replace(dict(other, enabled=False), beta)
+            expect(b"E", b"not confirmed")
+            check(*expected)
+            replace(disabled, beta)
+            expect(b"E", b"enabled 1")
+            expect(b"x", b"uninstalled 1")
+            check(*expected, "plugin enable alpha", "plugin uninstall alpha")
+        elif scenario == "legacy":
             expect(b"", b"org/beta")
             assert not bundle.exists()
             frame = expect(b"a", b"org/beta")
@@ -233,7 +317,8 @@ if __name__ == "__main__":
     binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as temp:
         exercise(binary, Path(temp))
-    for case in ("failure", "switch", "legacy", "incomplete"):
+    for case in ("failure", "switch", "legacy", "incomplete",
+                 "settings", "settings-override", "adopt", "extras", "lifecycle", "mid-batch"):
         with tempfile.TemporaryDirectory() as temp:
             exercise_lists(binary, Path(temp), case)
     print("Manage identity checks passed")

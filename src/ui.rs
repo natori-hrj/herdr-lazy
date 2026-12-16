@@ -891,7 +891,7 @@ impl ExtrasPicker {
             remaining = rest;
             lines.push(PickerLine::Category(cat));
             for extra in mine {
-                let listed = extra.plugins.iter().all(|p| listed.iter().any(|l| l == p));
+                let listed = extra.is_listed(listed);
                 lines.push(PickerLine::Item(PickerItem {
                     extra,
                     picked: false,
@@ -1028,10 +1028,7 @@ impl RecommendationsPicker {
             let Some(extra) = crate::extras::find(recommendation.extra_id) else {
                 continue;
             };
-            let listed = extra
-                .plugins
-                .iter()
-                .all(|plugin| listed.iter().any(|l| l == plugin));
+            let listed = extra.is_listed(listed);
             items.push(RecommendationItem {
                 extra,
                 reason: recommendation.reason,
@@ -1169,9 +1166,9 @@ impl AdoptPicker {
                     .into_iter()
                     .map(|entry| {
                         let repo = crate::Spec::parse(&entry).repo;
-                        let held = if listed.contains(&repo) {
+                        let held = if listed.iter().any(|l| crate::same_plugin_path(l, &repo)) {
                             Held::Listed
-                        } else if installed.contains(&repo) {
+                        } else if installed.iter().any(|l| crate::same_plugin_path(l, &repo)) {
                             Held::Installed
                         } else {
                             Held::Fresh
@@ -1337,6 +1334,13 @@ impl PendingBind {
             crate::BindTarget::Pane(id) => detail.panes.iter().any(|(pane, _, _)| pane == id),
         }
     }
+}
+
+#[derive(Clone, Copy)]
+enum LifecycleAction {
+    Uninstall,
+    Enable,
+    Disable,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1844,15 +1848,6 @@ impl App {
     /// Reapply the normal row nomination to a fresh inventory and the same
     /// observed list. Neither the lock nor Marketplace cache is consulted here.
     fn confirmed(&self, idx: usize, target: Option<&crate::BindTarget>) -> bool {
-        let Some(origin) = self.rows.get(idx) else {
-            return false;
-        };
-        let Some(detail) = origin.plugin_detail() else {
-            return false;
-        };
-        let Ok(record) = self.operation_record(idx) else {
-            return false;
-        };
         let Ok(bundle) = crate::observe_bundle(ConfigLookup::Probe) else {
             return false;
         };
@@ -1862,34 +1857,59 @@ impl App {
         let Ok(installed) = installed_plugins() else {
             return false;
         };
+        self.inventory_confirms(&[idx], target, &installed)
+    }
+
+    /// Compare every requested row with the same inventory before the first
+    /// command. A stale selection must not leave a partially applied batch.
+    fn inventory_confirms(
+        &self,
+        indices: &[usize],
+        target: Option<&crate::BindTarget>,
+        installed: &[Installed],
+    ) -> bool {
         use crate::plugin_trust::{registry_identity, BundleEvidence, InstalledSnapshot};
-        let snapshot = InstalledSnapshot::new(&installed);
-        let evidence = BundleEvidence::new(bundle.lines().iter().map(String::as_str));
-        let nominee = match &origin.key {
-            RowKey::Listed(line) => {
-                // The same list and unique row were checked above, so idx
-                // still names the original request, including its ref.
-                let exact = evidence.listed_record(idx, &snapshot);
-                listed_hit(&Spec::parse(line), &installed)
-                    .filter(|p| evidence.allows_listed(idx, &snapshot, p, exact))
-            }
-            RowKey::Direct { plugin_id, scope } => installed
-                .iter()
-                .find(|p| &p.plugin_id == plugin_id)
-                .filter(|p| {
-                    let identity = registry_identity(p);
-                    identity.scope() == scope.as_deref()
-                        && evidence.allows_direct(&snapshot, p, &identity)
-                        && !bundle
-                            .lines()
-                            .iter()
-                            .any(|line| p.matches(&Spec::parse(line)) != Match::None)
-                }),
+        let Some(bundle) = &self.bundle else {
+            return false;
         };
-        nominee
-            .filter(|p| p.plugin_id == detail.plugin_id)
-            .and_then(|p| p.operation.as_ref())
-            .is_some_and(|now| record.confirms(now, target))
+        let snapshot = InstalledSnapshot::new(installed);
+        let evidence = BundleEvidence::new(bundle.lines().iter().map(String::as_str));
+        indices.iter().all(|&idx| {
+            let Some(origin) = self.rows.get(idx) else {
+                return false;
+            };
+            let Some(detail) = origin.plugin_detail() else {
+                return false;
+            };
+            let Ok(record) = self.operation_record(idx) else {
+                return false;
+            };
+            let nominee = match &origin.key {
+                RowKey::Listed(line) => {
+                    // The same list and unique row were checked above, so idx
+                    // still names the original request, including its ref.
+                    let exact = evidence.listed_record(idx, &snapshot);
+                    listed_hit(&Spec::parse(line), installed)
+                        .filter(|p| evidence.allows_listed(idx, &snapshot, p, exact))
+                }
+                RowKey::Direct { plugin_id, scope } => installed
+                    .iter()
+                    .find(|p| &p.plugin_id == plugin_id)
+                    .filter(|p| {
+                        let identity = registry_identity(p);
+                        identity.scope() == scope.as_deref()
+                            && evidence.allows_direct(&snapshot, p, &identity)
+                            && !bundle
+                                .lines()
+                                .iter()
+                                .any(|line| p.matches(&Spec::parse(line)) != Match::None)
+                    }),
+            };
+            nominee
+                .filter(|p| p.plugin_id == detail.plugin_id)
+                .and_then(|p| p.operation.as_ref())
+                .is_some_and(|now| record.confirms(now, target))
+        })
     }
 
     fn open_logs(&mut self) {
@@ -2161,6 +2181,9 @@ impl App {
     fn require_current_bundle(&mut self) -> bool {
         let reason = match crate::observe_bundle(ConfigLookup::Probe) {
             Ok(current) if self.bundle.as_ref() == Some(&current) => return true,
+            Ok(_) if self.adopt.is_some() || self.browser.is_some() => {
+                "Plugin list changed · Esc then Ctrl+R".to_string()
+            }
             Ok(_) => "Plugin list changed · refresh with Ctrl+R".to_string(),
             Err(error) => bundle_read_error(&error),
         };
@@ -2217,83 +2240,81 @@ impl App {
         Ok(())
     }
 
-    /// Uninstall every target. The only bulk operation that destroys anything, so it reports
-    /// what it refused as well as what it did.
-    fn uninstall_targets(&mut self) {
+    /// Check the entire selection before issuing any command. Once a command
+    /// has run, check the next installation again before using its original ID.
+    fn apply_lifecycle(&mut self, action: LifecycleAction) {
         if !self.require_current_bundle() {
             return;
         }
-        let picked: Vec<(String, String, String)> = self
+        let indices: Vec<_> = self
             .targets()
-            .iter()
-            .filter_map(|&i| self.rows.get(i))
-            .filter_map(|r| {
-                r.installed
-                    .clone()
-                    .map(|(id, kind)| (id, kind, r.label.clone()))
+            .into_iter()
+            .filter(|&i| {
+                let row = &self.rows[i];
+                row.installed.is_some()
+                    && match action {
+                        LifecycleAction::Uninstall => true,
+                        LifecycleAction::Enable => row.enabled != Some(true),
+                        LifecycleAction::Disable => row.enabled != Some(false),
+                    }
             })
             .collect();
-        if picked.is_empty() {
-            self.flash = Some("nothing selected is installed".to_string());
+        if indices.is_empty() {
+            self.flash = Some(
+                match action {
+                    LifecycleAction::Uninstall => "nothing selected is installed",
+                    LifecycleAction::Enable => "nothing selected needs enabling",
+                    LifecycleAction::Disable => "nothing selected needs disabling",
+                }
+                .into(),
+            );
             return;
         }
-        let mut done = 0;
-        let mut refused = Vec::new();
-        for (id, kind, _label) in picked {
-            let msg = crate::uninstall_plugin(&id, &kind);
-            if msg.starts_with("uninstalled") {
-                done += 1;
-            } else {
-                refused.push(msg);
-            }
-        }
-        self.flash = Some(if refused.is_empty() {
-            format!("uninstalled {}", done)
-        } else {
-            format!("uninstalled {} · {}", done, refused.join(" · "))
-        });
-        self.clear_picks();
-        self.refresh();
-    }
-
-    /// Enable or disable every selected installed plugin. The command changes herdr's local
-    /// plugin state only; it never rewrites the bundle or lockfile.
-    fn set_enabled_targets(&mut self, enabled: bool) {
-        if !self.require_current_bundle() {
-            return;
-        }
-        let mut ids = Vec::new();
-        for i in self.targets() {
-            let Some(row) = self.rows.get(i) else {
-                continue;
-            };
-            let Some((id, _)) = row.installed.as_ref() else {
-                continue;
-            };
-            if row.enabled == Some(enabled) || ids.iter().any(|seen| seen == id) {
-                continue;
-            }
-            ids.push(id.clone());
-        }
-        let action = if enabled { "enable" } else { "disable" };
-        if ids.is_empty() {
-            let gerund = if enabled { "enabling" } else { "disabling" };
-            self.flash = Some(format!("nothing selected needs {}", gerund));
+        if !installed_plugins().is_ok_and(|now| self.inventory_confirms(&indices, None, &now)) {
+            self.flash = Some("Selection not confirmed · refresh with Ctrl+R".into());
             return;
         }
 
+        let mut seen = std::collections::HashSet::new();
         let mut done = 0;
         let mut errors = Vec::new();
-        for id in ids {
-            match crate::set_plugin_enabled(&id, enabled) {
+        for i in indices {
+            let Some((id, kind)) = &self.rows[i].installed else {
+                continue;
+            };
+            if !seen.insert(id) {
+                continue;
+            }
+            if seen.len() > 1 && !self.confirmed(i, None) {
+                errors.insert(0, "stopped · next installation not confirmed".into());
+                break;
+            }
+            let result = match action {
+                LifecycleAction::Uninstall => {
+                    let msg = crate::uninstall_plugin(id, kind);
+                    if msg.starts_with("uninstalled") {
+                        Ok(())
+                    } else {
+                        Err(msg)
+                    }
+                }
+                LifecycleAction::Enable => crate::set_plugin_enabled(id, true),
+                LifecycleAction::Disable => crate::set_plugin_enabled(id, false),
+            };
+            match result {
                 Ok(()) => done += 1,
                 Err(msg) => errors.push(msg),
             }
         }
+        let verb = match action {
+            LifecycleAction::Uninstall => "uninstalled",
+            LifecycleAction::Enable => "enabled",
+            LifecycleAction::Disable => "disabled",
+        };
         self.flash = Some(if errors.is_empty() {
-            format!("{}d {}", action, done)
+            format!("{verb} {done}")
         } else {
-            format!("{}d {} · {}", action, done, errors.join(" · "))
+            format!("{verb} {done} · {}", errors.join(" · "))
         });
         self.clear_picks();
         self.refresh();
@@ -4854,7 +4875,7 @@ fn event_loop(out: &mut impl Write) -> io::Result<()> {
                 })?;
                 app.refresh();
             }
-            KeyCode::Char('x') => app.uninstall_targets(),
+            KeyCode::Char('x') => app.apply_lifecycle(LifecycleAction::Uninstall),
             KeyCode::Char('X') => {
                 suspended(|| {
                     let _ = crate::cmd_sync(true, &[]);
@@ -4868,8 +4889,8 @@ fn event_loop(out: &mut impl Write) -> io::Result<()> {
                 })?;
                 app.refresh();
             }
-            KeyCode::Char('E') => app.set_enabled_targets(true),
-            KeyCode::Char('D') => app.set_enabled_targets(false),
+            KeyCode::Char('E') => app.apply_lifecycle(LifecycleAction::Enable),
+            KeyCode::Char('D') => app.apply_lifecycle(LifecycleAction::Disable),
             KeyCode::Char('a') => app.adopt_targets(),
             KeyCode::Char('A') => {
                 app.flash = Some(match crate::toggle_auto_sync() {
@@ -6214,6 +6235,40 @@ mod tests {
         assert_eq!(classify(&shifted), Action::Command('S'));
         let plain = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::NONE);
         assert_eq!(classify(&plain), Action::Command('s'));
+    }
+
+    #[test]
+    fn lifecycle_batch_requires_every_original_installation() {
+        let inventory = |second_repo: &str, timestamp: u64| {
+            crate::parse_plugin_list(&format!(
+                r#"{{"result":{{"plugins":[
+                    {{"plugin_id":"a","source":{{"kind":"github","owner":"org","repo":"alpha",
+                        "resolved_commit":"{SHA}","installed_unix_ms":1}}}},
+                    {{"plugin_id":"b","source":{{"kind":"github","owner":"org","repo":"{second_repo}",
+                        "resolved_commit":"{SHA}","installed_unix_ms":{timestamp}}}}}
+                ]}}}}"#
+            )).unwrap()
+        };
+        let original = inventory("beta", 2);
+        let app = App {
+            rows: rows(&[Spec::parse("org/alpha")], &original),
+            bundle: Some(crate::ObservedBundle {
+                path: "plugins.list".into(),
+                from_legacy: false,
+                contents: Some(vec!["org/alpha".into()]),
+            }),
+            ..App::default()
+        };
+        let batch = &[0, 1];
+        assert!(app.inventory_confirms(batch, None, &original));
+        for changed in [inventory("other", 2), inventory("beta", 3)] {
+            assert!(app.inventory_confirms(&[0], None, &changed));
+            assert!(!app.inventory_confirms(batch, None, &changed));
+        }
+        assert!(!app.inventory_confirms(batch, None, &original[..1]));
+        let mut reordered = original;
+        reordered.reverse();
+        assert!(app.inventory_confirms(batch, None, &reordered));
     }
 
     /// `x` uninstalls by herdr's plugin id, so every row that is actually installed must

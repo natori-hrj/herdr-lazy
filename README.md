@@ -376,7 +376,9 @@ and reviewing provenance work offline and leave legacy lists in place.
 If the default list is missing, Manage displays the legacy list, including its pins.
 An existing list, even an empty one, takes precedence. Setting `HERDR_LAZY_LIST` disables
 this fallback. If the list or its location changes while Manage is open, press `Ctrl+R`
-and review the selection before applying changes.
+and review the selection before applying changes. In Marketplace or the shared list
+picker, press Esc first. Theme and auto-sync changes also require a confirmed Herdr
+configuration directory, even when you keep the list elsewhere.
 
 The report labels the requested ref from `plugins.list`, the resolved revision reported
 by Herdr, the lock entry and the last push seen in the Marketplace cache. Unknown values
@@ -461,6 +463,12 @@ With nothing ticked they apply to the row under the cursor, so this changes noth
 anyone who never touches a checkbox. `esc` clears the selection.
 
 A click only ever ticks — nothing installs or uninstalls until you press a key for it.
+
+Before removing (`x`), enabling (`E`) or disabling (`D`) plugins, Manage checks every
+affected installation against a fresh Herdr inventory. If any target has changed or
+cannot be identified, the batch does not start. Manage checks each remaining target
+again before acting on it. If a later check fails, Manage stops and reports how many
+changes it already made. Press `Ctrl+R` and review the rows before trying again.
 
 ## Finding plugins
 
