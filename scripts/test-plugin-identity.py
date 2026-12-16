@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise Manage through a Unix PTY with a replaceable Herdr inventory."""
 
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -13,40 +14,40 @@ import termios
 import time
 
 
-def exercise(binary, root):
+@contextmanager
+def manage(binary, root, discovery=False):
     inventory = root / "inventory"
     calls = root / "calls"
     config = root / "config.toml"
     config.write_text("# initial\n")
     legacy = root / ".config/herdr-lazy/plugins.list"
-    legacy.parent.mkdir(parents=True)
-    legacy.write_text("example/legacy\n")
+    if not discovery:
+        legacy.parent.mkdir(parents=True, exist_ok=True)
+        legacy.write_text("example/legacy\n")
     herdr = root / "herdr"
     herdr.write_text("""#!/bin/sh
 case "$*" in
     --version) echo 'herdr 0.9.5' ;;
+    'plugin config-dir herdr-lazy') /bin/cat location ;;
     'plugin list --json') /bin/cat inventory ;;
     *) printf '%s\\n' "$*" >> calls; echo "response $(/usr/bin/wc -l < calls)" ;;
 esac
 """)
     herdr.chmod(0o700)
     calls.touch()
-    original = dict(plugin_id="demo", name="Demo", source={"kind": "local"},
-                    plugin_root="/fixture/first", enabled=True,
-                    actions=[dict(id="run", title="Run job", command=["demo"])],
-                    panes=[dict(id="panel", title="Open panel")])
 
     def replace(*records):
         inventory.write_text(json.dumps({"result": {"plugins": records}}))
 
-    replace(original)
+    env = dict(HOME=str(root), PATH=str(root), HERDR_BIN_PATH=str(herdr),
+               HERDR_LAZY_CONFIG_PATH=str(config), TERM="xterm-256color")
+    if not discovery:
+        env["HERDR_PLUGIN_CONFIG_DIR"] = str(root)
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (32, 100))
     proc = subprocess.Popen(
         [binary, "manage"], stdin=slave, stdout=slave, stderr=slave, cwd=root,
-        env=dict(HOME=str(root), PATH=str(root), HERDR_BIN_PATH=str(herdr),
-                 HERDR_PLUGIN_CONFIG_DIR=str(root), HERDR_LAZY_CONFIG_PATH=str(config),
-                 TERM="xterm-256color"),
+        env=env,
     )
     os.close(slave)
 
@@ -59,17 +60,39 @@ esac
             if remaining <= 0 or not select.select([master], [], [], remaining)[0]:
                 raise AssertionError((keys, marker, calls.read_text(), output[-500:]))
             output += os.read(master, 65536)
+        return output
 
     def check(*expected):
         assert calls.read_text().splitlines() == list(expected), calls.read_text()
 
+    try:
+        yield expect, check, replace, master
+        os.write(master, b"\x03")
+        assert proc.wait(timeout=5) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+        os.close(master)
+
+
+def exercise(binary, root):
+    config = root / "config.toml"
+    legacy = root / ".config/herdr-lazy/plugins.list"
+    inventory = root / "inventory"
+    original = dict(plugin_id="demo", name="Demo", source={"kind": "local"},
+                    plugin_root="/fixture/first", enabled=True,
+                    actions=[dict(id="run", title="Run job", command=["demo"])],
+                    panes=[dict(id="panel", title="Open panel")])
+
+    inventory.write_text(json.dumps({"result": {"plugins": [original]}}))
     action = "plugin action invoke run --plugin demo"
     pane = "plugin pane open --plugin demo --entrypoint panel"
     log = "plugin log list --plugin demo --limit 100"
     other = dict(original, plugin_root="/fixture/second")
-    try:
+    with manage(binary, root) as (expect, check, replace, master):
         expect(b"", b"demo")
-        expect(b"l", b"Run job")
+        expect(b"Gl", b"Run job")
         replace(other)
         expect(b"\r", b"not confirmed")
         expect(b"L", b"not confirmed")
@@ -141,16 +164,76 @@ esac
         bundle.write_bytes(b"\xff")
         expect(b"\r", b"not confirmed")
         check(action, pane, log, log, "server reload-config", action, action)
-        os.write(master, b"\x03")
-        assert proc.wait(timeout=5) == 0
-    finally:
-        if proc.poll() is None:
-            proc.kill()
-            proc.wait()
-        os.close(master)
+
+
+def exercise_lists(binary, root, scenario):
+    current = root / "current"
+    current.mkdir()
+    location = root / "location"
+    location.write_text(str(current) + "\n")
+    legacy = root / ".config/herdr-lazy/plugins.list"
+    legacy.parent.mkdir(parents=True, exist_ok=True)
+    bundle = current / "plugins.list"
+
+    def installed(name):
+        return dict(plugin_id=name, name=name, enabled=True,
+                    source=dict(kind="github", owner="org", repo=name,
+                                installed_unix_ms=123, resolved_commit="a" * 40))
+
+    plugins = [installed("alpha"), installed("beta")]
+    if scenario == "legacy":
+        plugins = [installed("beta")]
+        legacy.write_text("org/beta@v1\n")
+    elif scenario == "incomplete":
+        plugins = [dict(plugin_id="demo", name="Demo", source={"kind": "local"},
+                        actions=[dict(id="run", title="Run job")])]
+        bundle.touch()
+    else:
+        bundle.write_text("org/alpha\n")
+        legacy.write_text("org/beta\n")
+    (root / "inventory").write_text(json.dumps({"result": {"plugins": plugins}}))
+    with manage(binary, root, discovery=True) as (expect, check, _, _):
+        if scenario == "legacy":
+            expect(b"", b"org/beta")
+            assert not bundle.exists()
+            frame = expect(b"a", b"org/beta")
+            assert not bundle.exists(), bundle.read_text()
+            assert b"org/beta@v1" in frame
+            expect(b"U", b"press any key")
+            check()
+            assert bundle.read_text() == legacy.read_text() == "org/beta@v1\n"
+            expect(b" ", b"org/beta@v1")
+        elif scenario == "incomplete":
+            expect(b"", b"demo")
+            details = expect(b"l", b"p Provenance")
+            for hint in [b"Enter Run", b"b Bind", b"L Logs", b"Binding preview"]:
+                assert hint not in details, hint
+            assert b"Run job" in details
+            for key in (b"\r", b"b", b"L"):
+                expect(key, b"installation identity")
+            expect(b"p", b"Plugin provenance")
+            check()
+        else:
+            expect(b"", b"org/alpha")
+            if scenario == "failure":
+                location.unlink()
+            else:
+                location.write_text(str(legacy.parent) + "\n")
+            expect(b"L", b"not confirmed")
+            expect(b"X", b"Cannot read plugin list" if scenario == "failure" else b"Plugin list changed")
+            check()
+            location.write_text(str(current) + "\n")
+            expect(b"X", b"press any key")
+            check("plugin uninstall beta")
+            assert not legacy.with_name("plugins.lock").exists()
+            expect(b" ", b"org/alpha")
 
 
 if __name__ == "__main__":
+    binary = Path(sys.argv[1]).resolve()
     with tempfile.TemporaryDirectory() as temp:
-        exercise(Path(sys.argv[1]).resolve(), Path(temp))
+        exercise(binary, Path(temp))
+    for case in ("failure", "switch", "legacy", "incomplete"):
+        with tempfile.TemporaryDirectory() as temp:
+            exercise_lists(binary, Path(temp), case)
     print("Manage identity checks passed")

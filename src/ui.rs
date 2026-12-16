@@ -35,8 +35,8 @@ use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifier
 use crossterm::terminal;
 
 use crate::{
-    current_herdr_version, installed_plugins, pin_state, HerdrVersion, Installed, Match, PinState,
-    Spec,
+    current_herdr_version, installed_plugins, pin_state, ConfigLookup, HerdrVersion, Installed,
+    Match, PinState, Spec,
 };
 
 /// What the list says about one plugin.
@@ -1353,7 +1353,7 @@ impl App {
             ..App::default()
         };
         app.read_context();
-        app.read_main_snapshot(false);
+        app.read_main_snapshot(ConfigLookup::Cached);
         app
     }
 
@@ -1372,8 +1372,8 @@ impl App {
             };
     }
 
-    fn read_main_snapshot(&mut self, refresh_location: bool) {
-        let bundle = crate::observe_bundle(refresh_location);
+    fn read_main_snapshot(&mut self, lookup: ConfigLookup) {
+        let bundle = crate::observe_bundle(lookup);
         // The compatibility check is local, but the version comes from herdr itself. Read it
         // once for the whole refresh rather than once per installed plugin.
         let herdr_version = current_herdr_version();
@@ -1431,19 +1431,19 @@ impl App {
 
     fn refresh(&mut self) {
         self.read_context();
-        self.read_main_snapshot(true);
+        self.read_main_snapshot(ConfigLookup::Refresh);
     }
 
     /// Open a machine snapshot, sharing its local observation with the ordinary pane. Remote
     /// failures stay in their own entries and cannot change local rows.
     fn open_machine_view(&mut self) {
-        self.read_machine_view(false);
+        self.read_machine_view(ConfigLookup::Cached);
     }
 
-    fn read_machine_view(&mut self, refresh_location: bool) {
+    fn read_machine_view(&mut self, lookup: ConfigLookup) {
         self.machine_view = None;
         self.pending_machine = None;
-        let bundle = crate::observe_bundle(refresh_location);
+        let bundle = crate::observe_bundle(lookup);
         let installed = match installed_plugins() {
             Ok(installed) => installed,
             Err(error) => {
@@ -1472,7 +1472,7 @@ impl App {
     }
 
     fn reload_machine_view(&mut self) {
-        self.read_machine_view(true);
+        self.read_machine_view(ConfigLookup::Refresh);
         if self
             .machine_view
             .as_ref()
@@ -1568,6 +1568,9 @@ impl App {
             crate::machine::action_for(&entry.health.action_ids, action.action_base())
         });
 
+        if profile.is_none() && !self.require_current_bundle() {
+            return Ok(());
+        }
         self.machine_view = None;
         let mut outcome: Option<Result<(), String>> = None;
         suspended(|| {
@@ -1599,7 +1602,7 @@ impl App {
 
         // Re-read after returning to the pane. Herdr action invocation is asynchronous, so this
         // may still show `running`; the log result remains visible and can be refreshed with r.
-        self.read_machine_view(true);
+        self.read_machine_view(ConfigLookup::Refresh);
         self.flash = Some(machine_action_notification(action, &target, outcome));
         Ok(())
     }
@@ -1609,19 +1612,17 @@ impl App {
     }
 
     fn listed_repositories(&mut self) -> Option<Vec<String>> {
-        match crate::observe_bundle(true) {
-            Ok(bundle) => Some(
-                bundle
-                    .lines()
-                    .iter()
-                    .map(|line| Spec::parse(line).repo)
-                    .collect(),
-            ),
-            Err(error) => {
-                self.flash = Some(bundle_read_error(&error));
-                None
-            }
+        if !self.require_current_bundle() {
+            return None;
         }
+        Some(
+            self.bundle
+                .as_ref()?
+                .lines()
+                .iter()
+                .map(|line| Spec::parse(line).repo)
+                .collect(),
+        )
     }
 
     /// Render workspace information when the user asks for the detailed keymap. The values were
@@ -1784,6 +1785,9 @@ impl App {
 
         match action {
             ProfileAction::Merge => {
+                if !self.require_current_bundle() {
+                    return Ok(());
+                }
                 let result = crate::merge_specs_into_global_list(&profile.specs);
                 self.profile_open = false;
                 self.refresh();
@@ -1825,6 +1829,18 @@ impl App {
         Ok(())
     }
 
+    /// Used by both Details and dispatch. Missing evidence in the original
+    /// snapshot cannot be supplied by a later read.
+    fn operation_record(&self, idx: usize) -> Result<&crate::operation::Record, &'static str> {
+        let row = &self.rows[idx];
+        if unique_row(&self.rows, &row.key) != Some(idx) {
+            return Err("Read-only · multiple rows match this plugin");
+        }
+        row.plugin_detail()
+            .and_then(|detail| detail.operation.as_ref())
+            .ok_or("Read-only · Herdr did not provide a usable installation identity")
+    }
+
     /// Reapply the normal row nomination to a fresh inventory and the same
     /// observed list. Neither the lock nor Marketplace cache is consulted here.
     fn confirmed(&self, idx: usize, target: Option<&crate::BindTarget>) -> bool {
@@ -1834,13 +1850,10 @@ impl App {
         let Some(detail) = origin.plugin_detail() else {
             return false;
         };
-        let Some(record) = &detail.operation else {
+        let Ok(record) = self.operation_record(idx) else {
             return false;
         };
-        if unique_row(&self.rows, &origin.key) != Some(idx) {
-            return false;
-        }
-        let Ok(bundle) = crate::observe_bundle(true) else {
+        let Ok(bundle) = crate::observe_bundle(ConfigLookup::Probe) else {
             return false;
         };
         if self.bundle.as_ref() != Some(&bundle) {
@@ -1899,6 +1912,10 @@ impl App {
             return;
         };
 
+        if let Err(reason) = self.operation_record(idx) {
+            self.flash = Some(reason.into());
+            return;
+        }
         if !self.confirmed(idx, None) {
             self.flash = Some("Logs not confirmed · refresh with Ctrl+R".into());
             return;
@@ -2139,18 +2156,21 @@ impl App {
         }
     }
 
-    fn refuse_rejected_bundle(&mut self) -> bool {
-        if self.bundle_error.is_some() {
-            self.flash = Some("Operation unavailable · bundle snapshot rejected".into());
-            true
-        } else {
-            false
-        }
+    /// Local commands use the location cached when this view was loaded.
+    /// Recheck both that location and the selection before allowing changes.
+    fn require_current_bundle(&mut self) -> bool {
+        let reason = match crate::observe_bundle(ConfigLookup::Probe) {
+            Ok(current) if self.bundle.as_ref() == Some(&current) => return true,
+            Ok(_) => "Plugin list changed · refresh with Ctrl+R".to_string(),
+            Err(error) => bundle_read_error(&error),
+        };
+        self.flash = Some(reason);
+        false
     }
 
     /// Install every target that needs it, in one pass out of the alternate screen.
     fn install_targets(&mut self) -> io::Result<()> {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return Ok(());
         }
         let repos: Vec<String> = self
@@ -2174,7 +2194,7 @@ impl App {
     }
 
     fn update_targets(&mut self) -> io::Result<()> {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return Ok(());
         }
         let repos: Vec<String> = self
@@ -2200,7 +2220,7 @@ impl App {
     /// Uninstall every target. The only bulk operation that destroys anything, so it reports
     /// what it refused as well as what it did.
     fn uninstall_targets(&mut self) {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return;
         }
         let picked: Vec<(String, String, String)> = self
@@ -2239,7 +2259,7 @@ impl App {
     /// Enable or disable every selected installed plugin. The command changes herdr's local
     /// plugin state only; it never rewrites the bundle or lockfile.
     fn set_enabled_targets(&mut self, enabled: bool) {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return;
         }
         let mut ids = Vec::new();
@@ -2281,7 +2301,7 @@ impl App {
 
     /// Adopt every target that is installed but unlisted.
     fn adopt_targets(&mut self) {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return;
         }
         let names: Vec<String> = self
@@ -2308,7 +2328,7 @@ impl App {
 
     /// `r` — put the targets back to the commits in the lockfile.
     fn restore_targets(&mut self) -> io::Result<()> {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return Ok(());
         }
         let repos: Vec<String> = self
@@ -2621,6 +2641,13 @@ impl App {
             return None;
         };
         let name = entry.full_name.clone();
+        if b.is_listed(entry) {
+            self.flash = Some(format!("{name} is already in your list"));
+            return None;
+        }
+        if !self.require_current_bundle() {
+            return None;
+        }
         if let Err(e) = crate::add_to_list(&name) {
             self.flash = Some(format!("could not write the list: {}", e));
             return None;
@@ -2748,7 +2775,7 @@ impl App {
     }
 
     fn apply_extra_ids(&mut self, ids: Vec<String>, source: &str) {
-        if ids.is_empty() {
+        if ids.is_empty() || !self.require_current_bundle() {
             return;
         }
         let mut added: Vec<String> = Vec::new();
@@ -2820,6 +2847,9 @@ impl App {
             self.flash = Some("nothing ticked".to_string());
             return;
         }
+        if !self.require_current_bundle() {
+            return;
+        }
         let added = match crate::add_adopted_to_list(&from, &taken) {
             Ok(v) => v,
             Err(e) => {
@@ -2860,7 +2890,7 @@ impl App {
 
     /// `d` — stop managing an entry. Never uninstalls; that is `x`.
     fn drop_selected(&mut self) {
-        if self.refuse_rejected_bundle() {
+        if !self.require_current_bundle() {
             return;
         }
         let Some(row) = self.selected() else { return };
@@ -4809,6 +4839,7 @@ fn event_loop(out: &mut impl Write) -> io::Result<()> {
             // is the wrong thing to inherit. See the `S` arm below.
             // Space / Enter tick the row; every bulk action then applies to what is ticked.
             KeyCode::Char(' ') | KeyCode::Enter => app.toggle_pick(),
+            KeyCode::Char('I' | 'U' | 'X' | 'R') if !app.require_current_bundle() => continue,
             KeyCode::Char('i') => app.install_targets()?,
             KeyCode::Char('I') => {
                 suspended(|| {

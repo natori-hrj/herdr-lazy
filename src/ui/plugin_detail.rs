@@ -17,6 +17,8 @@ struct Body {
     lines: Vec<Line>,
     selected_row: Option<usize>,
     selected_label: Option<String>,
+    logs_available: bool,
+    unavailable: Option<&'static str>,
 }
 
 impl Body {
@@ -126,12 +128,27 @@ fn body(app: &App, width: u16) -> Body {
         return body;
     }
 
+    let items = App::bindable(detail);
+    let selected = items.get(app.detail_cursor);
+    let record = app.operation_record(idx);
+    body.logs_available = record.is_ok();
+    body.unavailable = match (record, selected) {
+        (Err(reason), _) => Some(reason),
+        (Ok(record), Some((target, _))) if !record.has_target(target) => {
+            Some("Run and bind unavailable · invalid or ambiguous entry ID")
+        }
+        _ => None,
+    };
+    if let Some(reason) = body.unavailable {
+        body.push_wrapped_color(reason, text_width, app.theme.color(Role::Warning));
+        body.push("");
+    }
+
     if !detail.description.is_empty() {
         body.push_wrapped(&detail.description, text_width);
         body.push("");
     }
 
-    let items = App::bindable(detail);
     if items.is_empty() && detail.events.is_empty() {
         body.push("No actions, panes or events declared.");
     }
@@ -178,7 +195,7 @@ fn body(app: &App, width: u16) -> Body {
         body.push("");
     }
 
-    if let Some((target, _)) = items.get(app.detail_cursor) {
+    if let Some((target, _)) = selected.filter(|_| body.unavailable.is_none()) {
         let (kind, command) = crate::bind_toml_fields(target, &detail.plugin_id);
         body.push_styled("Binding preview", Color::Plain, true);
         body.push(format!("  type = \"{kind}\""));
@@ -208,6 +225,10 @@ pub(super) fn confirm_selection_visible(app: &mut App, width: u16, height: u16) 
         return false;
     }
     let body = body(app, width);
+    if let Some(reason) = body.unavailable {
+        app.flash = Some(reason.into());
+        return false;
+    }
     let Some(selected) = body.selected_row else {
         app.flash = Some("No actions or panes available".to_string());
         return false;
@@ -335,17 +356,22 @@ pub(super) fn draw(app: &App, out: &mut impl Write, width: u16, height: u16) -> 
                 },
             );
             if body.selected_label.is_some() {
-                hints.push_str(if compact {
+                hints.push_str(if body.unavailable.is_some() {
+                    " · ↑↓ Select"
+                } else if compact {
                     " · ↑↓ Enter b"
                 } else {
                     " · ↑/↓ Select · Enter Run · b Bind"
                 });
             }
             if row.plugin_detail().is_some() && app.provenance_scroll.is_none() {
+                if body.logs_available {
+                    hints.push_str(if compact { " · L" } else { " · L Logs" });
+                }
                 hints.push_str(if compact {
-                    " · L · p Info"
+                    " · p Info"
                 } else {
-                    " · L Logs · p Provenance"
+                    " · p Provenance"
                 });
             }
             let (footer, _) = clip(&hints, columns);
@@ -386,21 +412,22 @@ mod tests {
     }
 
     fn fixture() -> App {
-        let plugin = Installed {
-            plugin_id: "example.plugin".into(),
-            name: "Plugin 界".into(),
-            description: "Navigation and workspace setup. ".repeat(3),
-            slug: Some("example/plugin".into()),
-            source_kind: "github".into(),
-            source_scope: crate::plugin_trust::SourceScope::GitHub("example/plugin".into()),
-            resolved_commit: Some(SHA.into()),
-            actions: (0..12)
-                .map(|i| (format!("example.plugin.action-{i}"), format!("Command {i}")))
-                .collect(),
-            events: vec!["workspace.created".into()],
-            ..Default::default()
-        };
-        let rows = rows(&[], &[plugin]);
+        let actions = (0..12)
+            .map(|i| format!(r#"{{"id":"example.plugin.action-{i}","title":"Command {i}"}}"#))
+            .collect::<Vec<_>>()
+            .join(",");
+        let plugins = crate::parse_plugin_list(&format!(
+            r#"{{"result":{{"plugins":[{{
+                "plugin_id":"example.plugin","name":"Plugin 界",
+                "description":"{}","enabled":false,
+                "source":{{"kind":"github","owner":"example","repo":"plugin",
+                    "resolved_commit":"{SHA}","installed_unix_ms":123}},
+                "actions":[{actions}],"events":[{{"on":"workspace.created"}}]
+            }}]}}}}"#,
+            "Navigation and workspace setup. ".repeat(3)
+        ))
+        .unwrap();
+        let rows = rows(&[], &plugins);
         App {
             rows,
             detail_of: Some(0),
@@ -412,6 +439,53 @@ mod tests {
         let mut output = Vec::new();
         app.draw(&mut output, width, height).unwrap();
         String::from_utf8(output).unwrap()
+    }
+
+    #[test]
+    fn incomplete_installation_keeps_details_read_only_at_each_width() {
+        let mut app = fixture();
+        app.rows[0].detail.as_mut().unwrap().operation = None;
+        for width in [50, 110] {
+            let frame = render(&app, width, 60);
+            assert!(frame.contains("Read-only"));
+            assert!(frame.contains("Command 0"));
+            assert!(frame.contains(" · p "));
+            for hint in ["Enter", "b Bind", " · L", "Binding preview"] {
+                assert!(!frame.contains(hint), "{hint} in {frame}");
+            }
+        }
+        assert!(!confirm_selection_visible(&mut app, 110, 60));
+        assert!(app.flash.unwrap().contains("installation identity"));
+    }
+
+    #[test]
+    fn ambiguous_action_preserves_logs_and_unrelated_pane() {
+        let plugins = crate::parse_plugin_list(&format!(
+            r#"{{"result":{{"plugins":[{{
+                "plugin_id":"demo","name":"Demo",
+                "source":{{"kind":"github","owner":"org","repo":"demo",
+                    "resolved_commit":"{SHA}","installed_unix_ms":123}},
+                "actions":[{{"id":"run","title":"First"}},{{"id":"run","title":"Second"}}],
+                "panes":[{{"id":"panel","title":"Panel"}}]
+            }}]}}}}"#
+        ))
+        .unwrap();
+        let mut app = App {
+            rows: rows(&[], &plugins),
+            detail_of: Some(0),
+            ..App::default()
+        };
+        let frame = render(&app, 110, 32);
+        assert!(frame.contains("ambiguous entry ID"));
+        assert!(frame.contains("L Logs"));
+        assert!(!frame.contains("Binding preview"));
+        assert!(!confirm_selection_visible(&mut app, 110, 32));
+        app.flash = None;
+        app.detail_cursor = 2;
+        assert!(confirm_selection_visible(&mut app, 110, 32));
+        let frame = render(&app, 110, 32);
+        assert!(frame.contains("Enter Run"));
+        assert!(frame.contains("Binding preview"));
     }
 
     #[test]
@@ -922,7 +996,11 @@ mod tests {
                 r#","url":"git@github.com:EXAMPLE/plugin.git""#,
             ),
         ] {
-            let p = registry_fixture(repo, "other-plugin", field);
+            let p = registry_fixture(
+                repo,
+                "other-plugin",
+                &format!(r#"{field},"installed_unix_ms":123"#),
+            );
             let mut app = App {
                 rows: rows_with_herdr_version(
                     &[Spec::parse(spec)],
@@ -951,7 +1029,7 @@ mod tests {
 
     #[test]
     fn an_unlisted_github_row_can_use_its_direct_id() {
-        let p = registry_fixture("plugin", "other-plugin", "");
+        let p = registry_fixture("plugin", "other-plugin", r#","installed_unix_ms":123"#);
         let app = App {
             rows: rows(&[], &[p]),
             detail_of: Some(0),
@@ -1069,14 +1147,20 @@ mod tests {
 
     #[test]
     fn weak_local_claim_does_not_authorize_a_bundle_row_but_direct_id_still_works() {
-        let plugin = Installed {
-            plugin_id: "local-plugin".into(),
-            name: "plugin".into(),
-            enabled: true,
-            source_kind: "local".into(),
-            actions: vec![("local.action".into(), "Local action".into())],
-            ..Installed::default()
+        let root = if cfg!(windows) {
+            "C:/fixture"
+        } else {
+            "/fixture"
         };
+        let plugin = crate::parse_plugin_list(&format!(
+            r#"{{"result":{{"plugins":[{{
+            "plugin_id":"local-plugin","name":"plugin","plugin_root":"{root}",
+            "source":{{"kind":"local"}},"actions":[{{"id":"local.action","title":"Local action"}}]
+        }}]}}}}"#
+        ))
+        .unwrap()
+        .pop()
+        .unwrap();
         assert_unattributed("example/plugin", std::slice::from_ref(&plugin));
         let mut app = App {
             rows: rows(&[], &[plugin]),

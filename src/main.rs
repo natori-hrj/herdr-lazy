@@ -198,10 +198,16 @@ pub(crate) const PLUGIN_ID: &str = "herdr-lazy";
 ///
 /// Cached: this shells out, and it is consulted several times per run.
 pub(crate) fn config_dir() -> PathBuf {
-    resolved_config_dir(false).unwrap_or_else(|_| legacy_config_dir())
+    resolved_config_dir(ConfigLookup::Cached).unwrap_or_else(|_| legacy_config_dir())
 }
 
-fn resolved_config_dir(refresh: bool) -> Result<PathBuf, &'static str> {
+enum ConfigLookup {
+    Cached,
+    Refresh,
+    Probe,
+}
+
+fn resolved_config_dir(lookup: ConfigLookup) -> Result<PathBuf, &'static str> {
     if let Some(path) = env::var_os("HERDR_PLUGIN_CONFIG_DIR") {
         return if path.is_empty() {
             Err("HERDR_PLUGIN_CONFIG_DIR is empty")
@@ -210,12 +216,18 @@ fn resolved_config_dir(refresh: bool) -> Result<PathBuf, &'static str> {
         };
     }
 
+    // Only a full view refresh may change the location used by subsequent
+    // CLI commands. A rejected probe must never redirect a later write.
+    if matches!(lookup, ConfigLookup::Probe) {
+        return discover_config_dir();
+    }
+
     // Share success *and* failure with compatibility callers such as saved themes, without
     // ever caching the fallback as evidence. Hold the lock through the single discovery.
     static DIR: std::sync::Mutex<Option<Result<PathBuf, &'static str>>> =
         std::sync::Mutex::new(None);
     let mut dir = DIR.lock().expect("config discovery cache");
-    if refresh {
+    if matches!(lookup, ConfigLookup::Refresh) {
         *dir = None;
     }
     dir.get_or_insert_with(discover_config_dir).clone()
@@ -589,6 +601,8 @@ fn bundle_lines(body: &str) -> Vec<String> {
 #[derive(PartialEq, Eq)]
 struct ObservedBundle {
     path: PathBuf,
+    // A later migration can preserve every line while changing the source.
+    from_legacy: bool,
     /// None is a confirmed missing leaf, distinct from observed empty contents.
     contents: Option<Vec<String>>,
 }
@@ -682,15 +696,39 @@ fn read_ui_bundle(path: &Path) -> Result<Option<Vec<String>>, BundleError> {
     }
 }
 
-fn observe_bundle(refresh: bool) -> Result<ObservedBundle, BundleError> {
-    let path = match bundle_override() {
+fn observe_bundle(lookup: ConfigLookup) -> Result<ObservedBundle, BundleError> {
+    let explicit = bundle_override();
+    let allow_legacy = explicit.is_none();
+    let path = match explicit {
         Some(path) => path,
-        None => resolved_config_dir(refresh)
+        None => resolved_config_dir(lookup)
             .map_err(BundleError::Location)?
             .join("plugins.list"),
     };
-    let contents = read_ui_bundle(&path)?;
-    Ok(ObservedBundle { path, contents })
+    let legacy = allow_legacy.then(|| legacy_config_dir().join("plugins.list"));
+    observe_bundle_at(path, legacy.as_deref())
+}
+
+fn observe_bundle_at(path: PathBuf, legacy: Option<&Path>) -> Result<ObservedBundle, BundleError> {
+    let mut contents = read_ui_bundle(&path)?;
+    let mut from_legacy = false;
+    // Follow the same precedence as migration without publishing anything.
+    // A fresh installation commonly has no legacy directory at all.
+    if let Some(old) = legacy.filter(|old| contents.is_none() && *old != path) {
+        match fs::symlink_metadata(old) {
+            Ok(_) => {
+                contents = read_ui_bundle(old)?;
+                from_legacy = contents.is_some();
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(bundle_content_error(old, e)),
+        }
+    }
+    Ok(ObservedBundle {
+        path,
+        from_legacy,
+        contents,
+    })
 }
 
 /// Move a bundle written by an earlier version into the location herdr gives us.
@@ -3667,15 +3705,22 @@ pub(crate) fn add_to_list(spec: &str) -> io::Result<String> {
     }
     migrate_legacy_bundle()?;
     let p = bundle_path();
-    if read_lines(&p).iter().any(|l| l.as_str() == spec) {
-        return Ok(format!("{} is already in your list", spec));
-    }
     ensure_parent(&p)?;
     let mut existing = match read_local_text(&p, "plugin list") {
         Ok(body) => body,
         Err(error) if error.kind() == io::ErrorKind::NotFound => String::new(),
         Err(error) => return Err(error),
     };
+    // An unpinned addition beside an existing pin would let update move
+    // the same installation. Compare repositories using the bytes we will edit.
+    let wanted = Spec::parse(spec);
+    if bundle_lines(&existing).iter().any(|line| {
+        line == spec
+            || (wanted.reference.is_none()
+                && same_plugin_path(&Spec::parse(line).repo, &wanted.repo))
+    }) {
+        return Ok(format!("{spec} is already in your list"));
+    }
     if !existing.is_empty() && !existing.ends_with('\n') {
         existing.push('\n');
     }
@@ -3683,6 +3728,12 @@ pub(crate) fn add_to_list(spec: &str) -> io::Result<String> {
     existing.push('\n');
     write_local_text(&p, &existing, "plugin list")?;
     Ok(format!("added {} to your list", spec))
+}
+
+// GitHub owner and repository names ignore case. Paths inside the repository do not.
+fn same_plugin_path(left: &str, right: &str) -> bool {
+    repo_root(left).eq_ignore_ascii_case(&repo_root(right))
+        && left.split('/').skip(2).eq(right.split('/').skip(2))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -4461,6 +4512,35 @@ mod tests {
         assert!(!current.exists(), "read-only check must not create a list");
         assert_eq!(fs::read(&legacy).unwrap(), body);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn manage_observes_legacy_only_for_a_missing_default_list() {
+        let current = scratch_lock("manage-legacy").with_file_name("plugins.list");
+        let legacy = current.with_file_name("old").join("plugins.list");
+        let observe = || observe_bundle_at(current.clone(), Some(&legacy));
+        assert!(observe().unwrap().contents.is_none());
+        fs::create_dir(legacy.parent().unwrap()).unwrap();
+        fs::write(&legacy, [0xff]).unwrap();
+        assert!(observe().is_err());
+        fs::write(&legacy, "org/beta@v1\n").unwrap();
+        let before = observe().unwrap();
+        assert_eq!(before.lines(), &["org/beta@v1"]);
+        assert!(before.from_legacy);
+        assert!(!current.exists());
+        assert!(observe_bundle_at(current.clone(), None)
+            .unwrap()
+            .contents
+            .is_none());
+
+        fs::copy(&legacy, &current).unwrap();
+        let after = observe().unwrap();
+        assert_eq!(after.lines(), before.lines());
+        assert!(after != before);
+        fs::write(&current, "").unwrap();
+        fs::write(&legacy, [0xff]).unwrap();
+        assert_eq!(observe().unwrap().contents, Some(vec![]));
+        clean_scratch_lock(&current);
     }
 
     #[test]

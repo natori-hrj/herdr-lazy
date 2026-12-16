@@ -373,6 +373,11 @@ wheel to scroll. Press `p` or Esc to return to the same action and scroll positi
 Missing or ambiguous installations show the available facts directly. Opening Details
 and reviewing provenance work offline and leave legacy lists in place.
 
+If the default list is missing, Manage displays the legacy list, including its pins.
+An existing list, even an empty one, takes precedence. Setting `HERDR_LAZY_LIST` disables
+this fallback. If the list or its location changes while Manage is open, press `Ctrl+R`
+and review the selection before applying changes.
+
 The report labels the requested ref from `plugins.list`, the resolved revision reported
 by Herdr, the lock entry and the last push seen in the Marketplace cache. Unknown values
 stay visible. A matching lock means the two recorded revisions agree. It cannot authenticate
@@ -381,7 +386,9 @@ the plugin or verify the files on disk.
 Manage re-reads the list and Herdr inventory before running an action, opening a pane,
 reading or reloading logs, or saving a key binding. Local links need an absolute plugin root
 or manifest path. GitHub installs need a repository, a full revision, and an installation
-time or path. If the installation or selected declaration has changed, the inventory is
+time or path. If those details are missing, you can still inspect the manifest and
+provenance. Manage hides the shortcuts for unavailable operations and explains why.
+If the installation or selected declaration has changed, the inventory is
 ambiguous, or a read fails, Manage skips the operation. Press `Ctrl+R` and inspect the
 current row before retrying. The inventory read and Herdr command are separate calls,
 so a change between them cannot be detected.

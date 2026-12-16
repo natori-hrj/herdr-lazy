@@ -150,6 +150,29 @@ fn assert_direct_edit_rejects_oversized_legacy(command: &str) {
 }
 
 #[test]
+fn unpinned_add_preserves_existing_pins_and_distinct_subdirectories() {
+    let root = fixture_root("add-pinned");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("plugins.list");
+    let original = "# keep\norg/beta@v1\norg/beta/Tools@v2\n";
+    fs::write(&list, original).unwrap();
+    for name in ["org/beta", "ORG/Beta/Tools", "org/beta/tools"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr-lazy"))
+            .args(["add", name])
+            .env("HERDR_LAZY_LIST", &list)
+            .env("HERDR_PLUGIN_CONFIG_DIR", &root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(&list).unwrap(),
+        format!("{original}org/beta/tools\n")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn add_rejects_oversized_legacy_before_changing_either_list() {
     assert_direct_edit_rejects_oversized_legacy("add");
 }
