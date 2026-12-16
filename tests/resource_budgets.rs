@@ -150,6 +150,29 @@ fn assert_direct_edit_rejects_oversized_legacy(command: &str) {
 }
 
 #[test]
+fn unpinned_add_preserves_existing_pins_and_distinct_subdirectories() {
+    let root = fixture_root("add-pinned");
+    fs::create_dir_all(&root).unwrap();
+    let list = root.join("plugins.list");
+    let original = "# keep\norg/beta@v1\norg/beta/Tools@v2\n";
+    fs::write(&list, original).unwrap();
+    for name in ["org/beta", "ORG/Beta/Tools", "org/beta/tools"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_herdr-lazy"))
+            .args(["add", name])
+            .env("HERDR_LAZY_LIST", &list)
+            .env("HERDR_PLUGIN_CONFIG_DIR", &root)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+    assert_eq!(
+        fs::read_to_string(&list).unwrap(),
+        format!("{original}org/beta/tools\n")
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn add_rejects_oversized_legacy_before_changing_either_list() {
     assert_direct_edit_rejects_oversized_legacy("add");
 }
@@ -459,5 +482,57 @@ fn lock_and_both_restore_commands_reject_linked_lock_leaves() {
         }
         fs::remove_file(leaf).unwrap();
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn failed_legacy_copy_never_publishes_a_prefix_and_can_retry() {
+    use std::os::unix::process::CommandExt;
+
+    let root = fixture_root("legacy-short-write");
+    let home = root.join("home");
+    let legacy = home.join(".config/herdr-lazy/plugins.list");
+    let current = root.join("current");
+    fs::create_dir_all(legacy.parent().unwrap()).unwrap();
+    fs::create_dir_all(&current).unwrap();
+    let contents = "owner/first\nowner/second\n";
+    fs::write(&legacy, contents).unwrap();
+    let list = || {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_herdr-lazy"));
+        command
+            .arg("list")
+            .env_remove("HERDR_LAZY_LIST")
+            .env("HOME", &home)
+            .env("HERDR_PLUGIN_CONFIG_DIR", &current);
+        command
+    };
+    let mut limited = list();
+    // Limit the child alone. A partial first write succeeds, then write_all
+    // sees EFBIG. Ignore SIGXFSZ so the child can run its cleanup path.
+    unsafe {
+        limited.pre_exec(|| {
+            let limit = libc::rlimit {
+                rlim_cur: 12,
+                rlim_max: 12,
+            };
+            if libc::signal(libc::SIGXFSZ, libc::SIG_IGN) == libc::SIG_ERR
+                || libc::setrlimit(libc::RLIMIT_FSIZE, &limit) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let failed = limited.output().unwrap();
+    assert!(!failed.status.success());
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), contents);
+    assert_eq!(fs::read_dir(&current).unwrap().count(), 0);
+    assert!(list().output().unwrap().status.success());
+    assert_eq!(
+        fs::read_to_string(current.join("plugins.list")).unwrap(),
+        contents
+    );
+    assert_eq!(fs::read_to_string(&legacy).unwrap(), contents);
     fs::remove_dir_all(root).unwrap();
 }

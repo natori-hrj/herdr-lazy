@@ -366,6 +366,35 @@ description someone had to remember to write:
 Enter runs the highlighted entry — an action, or a pane it opens — so you can try something
 without first working out how to reach it.
 
+### Checking a plugin’s origin
+
+In Details, press `p` for provenance. Use `j`/`k`, Page Up and Page Down, or the mouse
+wheel to scroll. Press `p` or Esc to return to the same action and scroll position.
+Missing or ambiguous installations show the available facts directly. Opening Details
+and reviewing provenance work offline and leave legacy lists in place.
+
+If the default list is missing, Manage displays the legacy list, including its pins.
+An existing list, even an empty one, takes precedence. Setting `HERDR_LAZY_LIST` disables
+this fallback. If the list or its location changes while Manage is open, press `Ctrl+R`
+and review the selection before applying changes. In Marketplace or the shared list
+picker, press Esc first. Theme and auto-sync changes also require a confirmed Herdr
+configuration directory, even when you keep the list elsewhere.
+
+The report labels the requested ref from `plugins.list`, the resolved revision reported
+by Herdr, the lock entry and the last push seen in the Marketplace cache. Unknown values
+stay visible. A matching lock means the two recorded revisions agree. It cannot authenticate
+the plugin or verify the files on disk.
+
+Manage re-reads the list and Herdr inventory before running an action, opening a pane,
+reading or reloading logs, or saving a key binding. Local links need an absolute plugin root
+or manifest path. GitHub installs need a repository, a full revision, and an installation
+time or path. If those details are missing, you can still inspect the manifest and
+provenance. Manage hides the shortcuts for unavailable operations and explains why.
+If the installation or selected declaration has changed, the inventory is
+ambiguous, or a read fails, Manage skips the operation. Press `Ctrl+R` and inspect the
+current row before retrying. The inventory read and Herdr command are separate calls,
+so a change between them cannot be detected.
+
 ### Binding it to a key
 
 herdr has no command palette, and a plugin manifest cannot suggest a keybinding. Until an
@@ -403,7 +432,7 @@ is refused rather than shadowed.
 
 ## Spotting updates
 
-`↑` beside a commit means the plugin's repository has been pushed to since that copy was
+`^` beside a commit means the plugin's repository has been pushed to since that copy was
 installed, and the header counts how many. `u` updates them.
 
 It is a hint, and worded as one. The comparison is between the marketplace index's
@@ -434,6 +463,12 @@ With nothing ticked they apply to the row under the cursor, so this changes noth
 anyone who never touches a checkbox. `esc` clears the selection.
 
 A click only ever ticks — nothing installs or uninstalls until you press a key for it.
+
+Before removing (`x`), enabling (`E`) or disabling (`D`) plugins, Manage checks every
+affected installation against a fresh Herdr inventory. If any target has changed or
+cannot be identified, the batch does not start. Manage checks each remaining target
+again before acting on it. If a later check fails, Manage stops and reports how many
+changes it already made. Press `Ctrl+R` and review the rows before trying again.
 
 ## Finding plugins
 

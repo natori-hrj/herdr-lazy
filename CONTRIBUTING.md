@@ -132,6 +132,13 @@ the Security tab.
 By contributing you agree that your work is licensed under the MIT Licence, as the rest of
 the project is.
 
+## Testing Manage operations
+
+On Unix, run `cargo build --locked` and then
+`python3 scripts/test-plugin-identity.py target/debug/herdr-lazy` with Python 3.11 or later.
+The test drives Manage in a PTY with a temporary configuration and a fake Herdr executable.
+It checks the commands that reach Herdr and the files left by accepted and refused bindings.
+
 ## Measuring TUI startup and local search
 
 Run the opt-in Unix PTY benchmark with Python 3 and a release build:
